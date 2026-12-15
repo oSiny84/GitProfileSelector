@@ -166,15 +166,24 @@ public sealed class ConfigurationService
 			{
 				WriteIndented = true
 			}));
-			bool flag = enable && settings.Rules.Count > 0;
-			if (flag)
+			if (enable && settings.Rules.Count > 0)
 			{
-				flag = !(await IsEnabled());
-			}
-			if (flag)
-			{
-				Backup(GlobalTarget());
-				Git.Require(await git.Run("config", "--global", "--add", "include.path", ManagedFile));
+				bool enabled = await IsEnabled();
+				if (!enabled || await IsOverriddenByGlobal())
+				{
+					Backup(GlobalTarget());
+					// Re-adding moves the include after global user/credential values (Git drops the emptied section).
+					if (enabled)
+					{
+						Git.Require(await git.Run("config", "--global", "--fixed-value", "--unset-all", "include.path", ManagedFile));
+					}
+					Git.Require(await git.Run("config", "--global", "--add", "include.path", ManagedFile));
+					if (await IsOverriddenByGlobal())
+					{
+						throw new InvalidOperationException($"전역 Git 설정({GlobalTarget()})의 user/credential 값이 앱 include보다 뒤에 있어 폴더 규칙을 덮어씁니다.\n" +
+							$"파일을 열어 'path = {ManagedFile}' 항목이 든 [include] 블록을 파일 맨 끝으로 옮겨 주세요.");
+					}
+				}
 			}
 		}
 		catch
@@ -183,6 +192,34 @@ public sealed class ConfigurationService
 			Restore(SettingsFile, oldSettings);
 			throw;
 		}
+	}
+
+	// Git keeps the last value read, so global user/credential entries after the managed include override every folder rule.
+	public async Task<bool> IsOverriddenByGlobal()
+	{
+		GitResult result = await git.Run("config", "--global", "--no-includes", "--null", "--list");
+		if (result.ExitCode is not (0 or 1))
+		{
+			Git.Require(result);
+		}
+		bool afterManaged = false;
+		bool overridden = false;
+		foreach (string entry in result.Output.Split('\0', StringSplitOptions.RemoveEmptyEntries))
+		{
+			int split = entry.IndexOf('\n');
+			string key = (split < 0) ? entry : entry.Substring(0, split);
+			string value = (split < 0) ? "" : entry.Substring(split + 1);
+			if (key.Equals("include.path", StringComparison.OrdinalIgnoreCase) && value == ManagedFile)
+			{
+				afterManaged = true;
+				overridden = false;
+			}
+			else if (afterManaged && (key.StartsWith("user.", StringComparison.OrdinalIgnoreCase) || key.StartsWith("credential.", StringComparison.OrdinalIgnoreCase)))
+			{
+				overridden = true;
+			}
+		}
+		return overridden;
 	}
 
 	public async Task Disable()
@@ -423,6 +460,11 @@ public sealed class ConfigurationService
 		{
 			conflict = true;
 			notes.Add("커밋 작성자 또는 이메일이 앱에서 선택한 프로필과 다릅니다. 저장소 자체 설정 등이 우선 적용될 수 있습니다.");
+		}
+		if (expected != null && await IsOverriddenByGlobal())
+		{
+			conflict = true;
+			notes.Add("전역 Git 설정의 user/credential 값이 앱 설정보다 뒤에 있어 폴더 규칙을 덮어씁니다. ‘연결된 폴더’에서 폴더를 선택하고 ‘선택한 설정 수정’ → ‘폴더에 계정 적용’을 누르면 순서가 정리됩니다.");
 		}
 		if (!enabled && rule != null)
 		{
