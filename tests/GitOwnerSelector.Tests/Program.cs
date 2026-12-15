@@ -51,6 +51,17 @@ Check(await service.IsEnabled(), "Managed include enabled");
 await service.Save(settings);
 var includes = Git.Require(await git.Run("config", "--global", "--no-includes", "--get-all", "include.path"));
 Check(includes.Split('\n').Length == 1, "Repeated apply does not duplicate global include");
+// Setting the global identity after enabling appends a new [user] section after the managed include.
+Git.Require(await git.Run("config", "--global", "--remove-section", "user"));
+Git.Require(await git.Run("config", "--global", "user.name", "Original"));
+Git.Require(await git.Run("config", "--global", "user.email", "original@example.com"));
+Check(await Get(repo, "user.name") == "Original" && await service.IsOverriddenByGlobal(), "Late global identity overrides folder rule (reproduced)");
+Check((await service.Inspect(repo)).Contains("폴더 규칙을 덮어씁니다"), "Global override surfaced by inspection");
+await service.Save(settings);
+Check(await Get(repo, "user.name") == work.Name && !await service.IsOverriddenByGlobal(), "Apply moves managed include after global identity");
+Check(await Get(outside, "user.name") == "Original", "Global default kept after reordering");
+includes = Git.Require(await git.Run("config", "--global", "--no-includes", "--get-all", "include.path"));
+Check(includes.Split('\n').Length == 1, "Reordering does not duplicate global include");
 var exact = await service.CreateRule(repo, false, personal.Id);
 settings.Rules.Add(exact);
 await service.Save(settings);

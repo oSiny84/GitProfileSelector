@@ -89,10 +89,19 @@ public sealed class ConfigurationService
         {
             AtomicWrite(ManagedFile, builder.ToString());
             AtomicWrite(SettingsFile, JsonSerializer.Serialize(settings, new JsonSerializerOptions { WriteIndented = true }));
-            if (enable && settings.Rules.Count > 0 && !await IsEnabled())
+            if (enable && settings.Rules.Count > 0)
             {
-                Backup(GlobalTarget());
-                Git.Require(await git.Run("config", "--global", "--add", "include.path", ManagedFile));
+                var enabled = await IsEnabled();
+                if (!enabled || await IsOverriddenByGlobal())
+                {
+                    Backup(GlobalTarget());
+                    // Re-adding moves the include after global user/credential values (Git drops the emptied section).
+                    if (enabled) Git.Require(await git.Run("config", "--global", "--fixed-value", "--unset-all", "include.path", ManagedFile));
+                    Git.Require(await git.Run("config", "--global", "--add", "include.path", ManagedFile));
+                    if (await IsOverriddenByGlobal())
+                        throw new InvalidOperationException($"전역 Git 설정({GlobalTarget()})의 user/credential 값이 앱 include보다 뒤에 있어 폴더 규칙을 덮어씁니다.\n" +
+                            $"파일을 열어 'path = {ManagedFile}' 항목이 든 [include] 블록을 파일 맨 끝으로 옮겨 주세요.");
+                }
             }
         }
         catch
@@ -101,6 +110,23 @@ public sealed class ConfigurationService
             Restore(SettingsFile, oldSettings);
             throw;
         }
+    }
+
+    // Git keeps the last value read, so global user/credential entries after the managed include override every folder rule.
+    public async Task<bool> IsOverriddenByGlobal()
+    {
+        var result = await git.Run("config", "--global", "--no-includes", "--null", "--list");
+        if (result.ExitCode is not (0 or 1)) Git.Require(result);
+        bool afterManaged = false, overridden = false;
+        foreach (var entry in result.Output.Split('\0', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var split = entry.IndexOf('\n');
+            var key = split < 0 ? entry : entry[..split];
+            var value = split < 0 ? "" : entry[(split + 1)..];
+            if (key.Equals("include.path", StringComparison.OrdinalIgnoreCase) && value == ManagedFile) { afterManaged = true; overridden = false; }
+            else if (afterManaged && (key.StartsWith("user.", StringComparison.OrdinalIgnoreCase) || key.StartsWith("credential.", StringComparison.OrdinalIgnoreCase))) overridden = true;
+        }
+        return overridden;
     }
 
     public async Task Disable()
@@ -125,6 +151,8 @@ public sealed class ConfigurationService
         lines.Add($"GitHub 기본 인증 계정: {(configured.ExitCode == 0 ? configured.Output : "미설정")}");
         var helpers = await git.Run("-C", folder, "config", "--get-urlmatch", "credential.helper", "https://github.com");
         lines.Add($"인증 도우미: {helpers.Output.Trim()}");
+        if (await IsEnabled() && await IsOverriddenByGlobal())
+            lines.Add("\n주의: 전역 Git 설정의 user/credential 값이 앱 설정보다 뒤에 있어 폴더 규칙을 덮어씁니다.\n목록에서 폴더를 선택하고 ‘폴더 연결 추가’를 다시 누르면 순서가 정리됩니다.");
         var local = await git.Run("-C", folder, "config", "--local", "--get-regexp", @"^(user\.|credential\.|url\.)");
         if (local.ExitCode == 0) lines.Add("\n주의: 저장소 자체에 사용자/인증/URL 설정이 있습니다. 폴더의 기본값보다 우선할 수 있습니다.");
         var remotes = Git.Require(await git.Run("-C", folder, "remote"));
